@@ -163,7 +163,11 @@ export class TrustlessGateway {
       if (signal?.aborted === true) {
         throw new Error(`Fetching raw block for CID ${cid} from gateway ${this.url} was aborted`)
       }
-      this.#errors++
+      // Reliability measures gateway attempts, independent of how many
+      // callers were waiting for this request.
+      if (pending == null) {
+        this.#errors++
+      }
       throw new Error(`Unable to fetch raw block for CID ${cid} - ${cause.message}`)
     } finally {
       if (onAbort != null) {
@@ -219,7 +223,8 @@ export class TrustlessGateway {
     }))
 
     signal.throwIfAborted()
-    const res = await fetch(gwUrl.toString(), reqInit)
+    const requestUrl = gwUrl.toString()
+    const res = await fetch(requestUrl, reqInit)
     if (this.log.enabled) {
       this.log(`received response
 HTTP/1.1 %d %s
@@ -228,17 +233,10 @@ HTTP/1.1 %d %s
     }
 
     if (!res.ok) {
-      this.#errors++
       throw new Error(`Unable to fetch raw block for CID ${cid} from gateway ${this.url}, received ${res.status} ${res.statusText}`)
     }
 
-    options.onProgress?.(new CustomProgressEvent<BlockBrokerConnectedProgressEvent>('helia:block-broker:connected', {
-      broker: 'trustless-gateway',
-      type: 'connected',
-      provider: this.peer,
-      address: uriToMultiaddr(gwUrl.toString()),
-      cid
-    }))
+    options.onProgress?.(new CustomProgressEvent<BlockBrokerConnectedProgressEvent>('helia:block-broker:connected', connectedDetail(this.peer, requestUrl, cid)))
 
     options.onProgress?.(new CustomProgressEvent<BlockBrokerRequestBlockProgressEvent>('helia:block-broker:request-block', {
       broker: 'trustless-gateway',
@@ -314,5 +312,27 @@ HTTP/1.1 %d %s
 
   toString (): string {
     return `TrustlessGateway(${this.url})`
+  }
+}
+
+// Most listeners only inspect the event type. Keep a per-event snapshot of
+// the requested URL and parse its multiaddr only if a listener reads it.
+function connectedDetail (provider: BlockBrokerConnectedProgressEvent['provider'], url: string, cid: CID): BlockBrokerConnectedProgressEvent {
+  let address: BlockBrokerConnectedProgressEvent['address'] | string = url
+
+  return {
+    broker: 'trustless-gateway',
+    type: 'connected',
+    provider,
+    get address () {
+      if (typeof address === 'string') {
+        address = uriToMultiaddr(address)
+      }
+      return address
+    },
+    set address (value) {
+      address = value
+    },
+    cid
   }
 }
