@@ -82,8 +82,7 @@ export class TrustlessGateway {
 
   /**
    * A map of pending responses for this gateway. This is used to ensure that
-   * only one request per CID is made to a given gateway at a time, and that we
-   * don't make multiple in-flight requests for the same CID to the same gateway.
+   * concurrent requests for the same multihash and byte limit share a fetch.
    */
   readonly #pendingResponses = new Map<string, Promise<Uint8Array>>()
 
@@ -119,117 +118,145 @@ export class TrustlessGateway {
    * https://specs.ipfs.tech/http-gateways/trustless-gateway/
    */
   async getRawBlock (cid: CID, options: GetRawBlockOptions = {}): Promise<Uint8Array> {
-    const gwUrl = new URL(this.url.toString())
-    gwUrl.pathname = `/ipfs/${cid.toString()}`
-    const maxSize = options.maxSize ?? DEFAULT_MAX_SIZE
-
-    // necessary as not every gateway supports dag-cbor, but every should support
-    // sending raw block as-is
-    gwUrl.search = '?format=raw'
-
-    if (options.signal?.aborted === true) {
+    const signal = options.signal
+    if (signal?.aborted === true) {
       throw new Error(`Signal to fetch raw block for CID ${cid} from gateway ${this.url} was aborted prior to fetch`)
     }
 
+    // Share raw bytes across codecs, but never apply another caller's size limit.
+    const maxSize = options.maxSize ?? DEFAULT_MAX_SIZE
     const blockId = this.#uniqueBlockId(cid)
-
-    // workaround for https://github.com/nodejs/node/issues/52635
-    const innerController = new AbortController()
-    const abortInnerSignal = (): void => {
-      innerController.abort()
-    }
-    options.signal?.addEventListener('abort', abortInnerSignal)
+    const key = maxSize === DEFAULT_MAX_SIZE ? blockId : `${blockId}:${maxSize}`
+    const pending = this.#pendingResponses.get(key)
+    let onAbort: (() => void) | undefined
 
     try {
-      let pendingResponse: Promise<Uint8Array> | undefined = this.#pendingResponses.get(blockId)
-      if (pendingResponse == null) {
-        this.#attempts++
-        const defaultReqInit: RequestInit = {
-          signal: innerController.signal,
-          headers: {
-            Accept: 'application/vnd.ipld.raw'
-          },
-          cache: 'force-cache'
+      if (pending != null) {
+        if (signal == null) {
+          return await pending
         }
 
-        const reqInit: RequestInit = this.transformRequestInit != null ? await this.transformRequestInit(defaultReqInit) : defaultReqInit
-
-        // Validate transformed headers before emitting progress, even when logging is off.
-        const logRequest = this.log.enabled
-        if (logRequest || this.transformRequestInit != null) {
-          const headers = new Headers(reqInit.headers)
-          if (logRequest) {
-            this.log(`sending request
-%s %s HTTP/1.1
-%s
-`, reqInit.method ?? 'GET', gwUrl, [...headers.entries()].map(([key, value]) => `${key}: ${value}`).join('\n'))
-          }
-        }
-
-        options.onProgress?.(new CustomProgressEvent<BlockBrokerConnectProgressEvent>('helia:block-broker:connect', {
-          broker: 'trustless-gateway',
-          type: 'connect',
-          provider: this.peer,
-          cid
-        }))
-
-        pendingResponse = fetch(gwUrl.toString(), reqInit).then(async (res) => {
-          if (this.log.enabled) {
-            this.log(`received response
-HTTP/1.1 %d %s
-%s
-`, res.status, res.statusText, [...res.headers.entries()].map(([key, value]) => `${key}: ${value}`).join('\n'))
-          }
-
-          if (!res.ok) {
-            this.#errors++
-            throw new Error(`Unable to fetch raw block for CID ${cid} from gateway ${this.url}, received ${res.status} ${res.statusText}`)
-          }
-
-          options.onProgress?.(new CustomProgressEvent<BlockBrokerConnectedProgressEvent>('helia:block-broker:connected', {
-            broker: 'trustless-gateway',
-            type: 'connected',
-            provider: this.peer,
-            address: uriToMultiaddr(gwUrl.toString()),
-            cid
-          }))
-
-          options.onProgress?.(new CustomProgressEvent<BlockBrokerRequestBlockProgressEvent>('helia:block-broker:request-block', {
-            broker: 'trustless-gateway',
-            type: 'request-block',
-            provider: this.peer,
-            cid
-          }))
-
-          // limited Response ensures the body is less than 2MiB (or configurable maxSize)
-          // see https://github.com/ipfs/helia/issues/790
-          const body = await limitedResponse(res, maxSize, { signal: innerController.signal, log: this.log })
-
-          options.onProgress?.(new CustomProgressEvent<BlockBrokerReceiveBlockProgressEvent>('helia:block-broker:receive-block', {
-            broker: 'trustless-gateway',
-            type: 'receive-block',
-            provider: this.peer,
-            cid
-          }))
-
-          this.#successes++
-          return body
+        // A waiting caller can stop waiting without cancelling the shared fetch.
+        return await new Promise<Uint8Array>((resolve, reject) => {
+          onAbort = () => { reject(signal.reason) }
+          signal.addEventListener('abort', onAbort)
+          void pending.then(resolve, reject)
         })
-        this.#pendingResponses.set(blockId, pendingResponse)
       }
-      return await pendingResponse
+
+      // Workaround for https://github.com/nodejs/node/issues/52635
+      const innerController = new AbortController()
+      if (signal != null) {
+        onAbort = () => { innerController.abort() }
+        signal.addEventListener('abort', onAbort)
+      }
+
+      this.#attempts++
+      const response = this.#fetchRawBlock(cid, options, maxSize, innerController.signal)
+      this.#pendingResponses.set(key, response)
+      return await response
     } catch (cause: any) {
       // @ts-expect-error - TS thinks signal?.aborted can only be false now
       // because it was checked for true above.
-      if (options.signal?.aborted === true) {
+      if (signal?.aborted === true) {
         throw new Error(`Fetching raw block for CID ${cid} from gateway ${this.url} was aborted`)
       }
       this.#errors++
       throw new Error(`Unable to fetch raw block for CID ${cid} - ${cause.message}`)
     } finally {
-      options.signal?.removeEventListener('abort', abortInnerSignal)
-      this.#pendingResponses.delete(blockId)
+      if (onAbort != null) {
+        signal?.removeEventListener('abort', onAbort)
+      }
+      if (pending == null) {
+        this.#pendingResponses.delete(key)
+      }
     }
+  }
+
+  async #fetchRawBlock (cid: CID, options: GetRawBlockOptions, maxSize: number, signal: AbortSignal): Promise<Uint8Array> {
+    const gwUrl = new URL(this.url.toString())
+    gwUrl.pathname = `/ipfs/${cid.toString()}`
+    gwUrl.search = '?format=raw'
+
+    // Publish the pending promise before user callbacks can start another request.
+    if (this.transformRequestInit != null || options.onProgress != null || this.log.enabled) {
+      await Promise.resolve()
+      signal.throwIfAborted()
+    }
+
+    const defaultReqInit: RequestInit = {
+      signal,
+      headers: {
+        Accept: 'application/vnd.ipld.raw'
+      },
+      cache: 'force-cache'
+    }
+
+    const reqInit: RequestInit = this.transformRequestInit != null ? await this.transformRequestInit(defaultReqInit) : defaultReqInit
+
+    signal.throwIfAborted()
+
+    // Validate transformed headers before emitting progress, even when logging is off.
+    const logRequest = this.log.enabled
+    if (logRequest || this.transformRequestInit != null) {
+      const headers = new Headers(reqInit.headers)
+      if (logRequest) {
+        this.log(`sending request
+%s %s HTTP/1.1
+%s
+`, reqInit.method ?? 'GET', gwUrl, [...headers.entries()].map(([key, value]) => `${key}: ${value}`).join('\n'))
+      }
+    }
+
+    options.onProgress?.(new CustomProgressEvent<BlockBrokerConnectProgressEvent>('helia:block-broker:connect', {
+      broker: 'trustless-gateway',
+      type: 'connect',
+      provider: this.peer,
+      cid
+    }))
+
+    signal.throwIfAborted()
+    const res = await fetch(gwUrl.toString(), reqInit)
+    if (this.log.enabled) {
+      this.log(`received response
+HTTP/1.1 %d %s
+%s
+`, res.status, res.statusText, [...res.headers.entries()].map(([key, value]) => `${key}: ${value}`).join('\n'))
+    }
+
+    if (!res.ok) {
+      this.#errors++
+      throw new Error(`Unable to fetch raw block for CID ${cid} from gateway ${this.url}, received ${res.status} ${res.statusText}`)
+    }
+
+    options.onProgress?.(new CustomProgressEvent<BlockBrokerConnectedProgressEvent>('helia:block-broker:connected', {
+      broker: 'trustless-gateway',
+      type: 'connected',
+      provider: this.peer,
+      address: uriToMultiaddr(gwUrl.toString()),
+      cid
+    }))
+
+    options.onProgress?.(new CustomProgressEvent<BlockBrokerRequestBlockProgressEvent>('helia:block-broker:request-block', {
+      broker: 'trustless-gateway',
+      type: 'request-block',
+      provider: this.peer,
+      cid
+    }))
+
+    // limited Response ensures the body is less than 2MiB (or configurable maxSize)
+    // see https://github.com/ipfs/helia/issues/790
+    const body = await limitedResponse(res, maxSize, { signal, log: this.log })
+
+    options.onProgress?.(new CustomProgressEvent<BlockBrokerReceiveBlockProgressEvent>('helia:block-broker:receive-block', {
+      broker: 'trustless-gateway',
+      type: 'receive-block',
+      provider: this.peer,
+      cid
+    }))
+
+    this.#successes++
+    return body
   }
 
   /**
