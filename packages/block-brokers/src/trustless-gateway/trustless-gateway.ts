@@ -154,11 +154,17 @@ export class TrustlessGateway {
 
         const reqInit: RequestInit = this.transformRequestInit != null ? await this.transformRequestInit(defaultReqInit) : defaultReqInit
 
-        const headers = new Headers(reqInit.headers)
-        this.log(`sending request
+        // Validate transformed headers before emitting progress, even when logging is off.
+        const logRequest = this.log.enabled
+        if (logRequest || this.transformRequestInit != null) {
+          const headers = new Headers(reqInit.headers)
+          if (logRequest) {
+            this.log(`sending request
 %s %s HTTP/1.1
 %s
 `, reqInit.method ?? 'GET', gwUrl, [...headers.entries()].map(([key, value]) => `${key}: ${value}`).join('\n'))
+          }
+        }
 
         options.onProgress?.(new CustomProgressEvent<BlockBrokerConnectProgressEvent>('helia:block-broker:connect', {
           broker: 'trustless-gateway',
@@ -168,10 +174,12 @@ export class TrustlessGateway {
         }))
 
         pendingResponse = fetch(gwUrl.toString(), reqInit).then(async (res) => {
-          this.log(`received response
+          if (this.log.enabled) {
+            this.log(`received response
 HTTP/1.1 %d %s
 %s
 `, res.status, res.statusText, [...res.headers.entries()].map(([key, value]) => `${key}: ${value}`).join('\n'))
+          }
 
           if (!res.ok) {
             this.#errors++

@@ -2,6 +2,7 @@ import { getNetConfig, isPrivate } from '@libp2p/utils'
 import { DNS, HTTP, HTTPS } from '@multiformats/multiaddr-matcher'
 import { multiaddrToUri } from '@multiformats/multiaddr-to-uri'
 import { Uint8ArrayList } from 'uint8arraylist'
+import { concat as uint8ArrayConcat } from 'uint8arrays/concat'
 import { TrustlessGateway } from './trustless-gateway.ts'
 import type { TrustlessGatewayGetBlockProgressEvents } from './index.ts'
 import type { TransformRequestInit } from './trustless-gateway.ts'
@@ -100,6 +101,8 @@ export async function limitedResponse (response: Response, byteLimit: number, op
   }
 
   const chunkList = new Uint8ArrayList()
+  const fragments: Uint8Array[] = []
+  let received = 0
 
   try {
     while (true) {
@@ -112,11 +115,30 @@ export async function limitedResponse (response: Response, byteLimit: number, op
         break
       }
 
-      chunkList.append(value)
+      // Keep ordinary chunks by reference and batch tiny fragments so a
+      // stream of single bytes does not retain one view per byte.
+      if (value instanceof Uint8Array && value.byteLength < 256) {
+        if (value.byteLength > 0) {
+          fragments.push(value)
+        }
+      } else {
+        if (fragments.length > 0) {
+          chunkList.appendAll(fragments)
+          fragments.length = 0
+        }
+        chunkList.append(value)
+      }
 
-      if (chunkList.byteLength > byteLimit) {
+      received += value.byteLength
+      if (received > byteLimit) {
         // No need to consume body here, as we were streaming and hit the limit
-        throw new Error(`Response body is greater than the limit (${byteLimit}), received ${chunkList.byteLength} bytes.`)
+        throw new Error(`Response body is greater than the limit (${byteLimit}), received ${received} bytes.`)
+      }
+
+      // Copy only full batches, each smaller than 32 KiB.
+      if (fragments.length === 128) {
+        chunkList.append(uint8ArrayConcat(fragments))
+        fragments.length = 0
       }
     }
   } finally {
@@ -129,5 +151,6 @@ export async function limitedResponse (response: Response, byteLimit: number, op
       })
   }
 
+  chunkList.appendAll(fragments)
   return chunkList.subarray()
 }
