@@ -1,9 +1,11 @@
 import { defaultLogger } from '@libp2p/logger'
+import { uriToMultiaddr } from '@multiformats/uri-to-multiaddr'
 import { expect } from 'aegir/chai'
 import { CID } from 'multiformats/cid'
 import Sinon from 'sinon'
 import { TrustlessGateway } from '../src/trustless-gateway/trustless-gateway.ts'
 import type { TransformRequestInit } from '../src/trustless-gateway/trustless-gateway.ts'
+import type { BlockBrokerConnectedProgressEvent } from '@helia/interface'
 
 describe('TrustlessGateway pending requests', () => {
   const cid = CID.parse('bafybeic3q4y65yxu3yckr76q63bcvanhklwf6cwxuacnrot6v3gykrgsvq')
@@ -39,6 +41,67 @@ describe('TrustlessGateway pending requests', () => {
     expect(fetch.firstCall.args[1]?.headers).to.deep.equal({ 'x-test': 'value' })
     expect(progress.callCount).to.equal(4)
     expect(client.getStats()).to.include({ attempts: 1, successes: 1, pendingResponses: 0 })
+  })
+
+  it('defers progress address parsing, preserving each request URL, identity and writable fields', async () => {
+    const client = gateway()
+    const fetch = Sinon.stub(globalThis, 'fetch').callsFake(async () => new Response(bytes))
+    const progress = Sinon.spy()
+    await client.getRawBlock(cid, { onProgress: progress })
+    const detail = progress.secondCall.args[0].detail as BlockBrokerConnectedProgressEvent
+
+    // Reading the address later must still report this request, even if the
+    // next request is for a different host, CID or protocol.
+    client.url.href = 'http://[::1]:5001/other?old=1'
+    await client.getRawBlock(cid.toV0(), { onProgress: progress })
+    const next = progress.getCall(5).args[0].detail as BlockBrokerConnectedProgressEvent
+    expect(Object.getOwnPropertyDescriptor(detail, 'address')?.get).to.be.a('function')
+    expect(Object.keys(detail)).to.include('address')
+    expect(detail.address.toString()).to.equal(uriToMultiaddr(String(fetch.firstCall.args[0])).toString())
+    expect(detail.address).to.equal(detail.address)
+    expect(next.address.toString()).to.equal(uriToMultiaddr(String(fetch.secondCall.args[0])).toString())
+    expect(next.address).to.not.equal(detail.address)
+    detail.address = next.address
+    expect(detail.address).to.equal(next.address)
+  })
+
+  it('counts one failed request instead of one error per subscriber or HTTP status', async () => {
+    const client = gateway()
+    const fetch = Sinon.stub(globalThis, 'fetch')
+    fetch.onFirstCall().resolves(new Response(null, { status: 503 }))
+    fetch.onSecondCall().rejects(new Error('unreachable'))
+    fetch.onThirdCall().resolves(new Response(bytes))
+
+    for (const [i, message] of ['503', 'unreachable'].entries()) {
+      const requests = Array.from({ length: 4 }, () => client.getRawBlock(cid))
+      await Promise.all(requests.map(async request => {
+        await expect(request).to.be.rejectedWith(message)
+      }))
+      expect(client.getStats()).to.include({ attempts: i + 1, errors: i + 1, pendingResponses: 0 })
+    }
+
+    expect(await client.getRawBlock(cid)).to.deep.equal(bytes)
+    expect(client.getStats()).to.include({ attempts: 3, successes: 1, errors: 2 })
+    expect(client.reliability()).to.equal(1 / 9)
+  })
+
+  it('never penalizes a gateway for subscribers of an aborted fetch', async () => {
+    const client = gateway()
+    const controller = new AbortController()
+    const fetch = Sinon.stub(globalThis, 'fetch').callsFake(async (_, init) => {
+      await Promise.resolve()
+      init?.signal?.throwIfAborted()
+      return new Response(bytes)
+    })
+    const original = client.getRawBlock(cid, { signal: controller.signal })
+    const waiting = client.getRawBlock(cid)
+    controller.abort()
+    await Promise.all([
+      expect(original).to.be.rejectedWith('was aborted'),
+      expect(waiting).to.be.rejectedWith('Unable to fetch raw block')
+    ])
+    expect(fetch.callCount).to.equal(1)
+    expect(client.getStats()).to.include({ attempts: 1, errors: 0, successes: 0, pendingResponses: 0 })
   })
 
   it('publishes the request before progress callbacks can re-enter', async () => {
