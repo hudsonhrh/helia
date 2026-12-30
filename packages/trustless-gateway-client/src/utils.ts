@@ -14,15 +14,12 @@ import type { CID } from 'multiformats/cid'
 import type { ProgressOptions } from 'progress-events'
 
 export function filterNonHTTPMultiaddrs (multiaddrs: Multiaddr[], allowInsecure: boolean, allowLocal: boolean): Multiaddr[] {
-  return multiaddrs.filter(ma => {
-    const isHttps = HTTPS.exactMatch(ma)
-    const isHttp = HTTP.exactMatch(ma)
+  return multiaddrs.filter(httpAddressFilter(allowInsecure, allowLocal))
+}
 
-    if (!isHttps && !isHttp) {
-      return false
-    }
-
-    if (isHttps || (allowInsecure && isHttp)) {
+function httpAddressFilter (allowInsecure: boolean, allowLocal: boolean): (ma: Multiaddr) => boolean {
+  return ma => {
+    if (HTTPS.exactMatch(ma) || (allowInsecure && HTTP.exactMatch(ma))) {
       if (allowLocal) {
         return true
       }
@@ -36,7 +33,7 @@ export function filterNonHTTPMultiaddrs (multiaddrs: Multiaddr[], allowInsecure:
 
     // When allowInsecure is false and allowLocal is true, allow multiaddrs with
     // "127.0.0.1", "localhost", or any subdomain ending with ".localhost"
-    if (!allowInsecure && allowLocal) {
+    if (!allowInsecure && allowLocal && HTTP.exactMatch(ma)) {
       const { host } = getNetConfig(ma)
 
       if (host === '127.0.0.1' || host === 'localhost' || host.endsWith('.localhost')) {
@@ -45,7 +42,7 @@ export function filterNonHTTPMultiaddrs (multiaddrs: Multiaddr[], allowInsecure:
     }
 
     return false
-  })
+  }
 }
 
 export interface FindHttpGatewayProvidersOptions extends AbortOptions, ProgressOptions<TrustlessGatewayGetBlockProgressEvents> {
@@ -53,19 +50,15 @@ export interface FindHttpGatewayProvidersOptions extends AbortOptions, ProgressO
 }
 
 export async function * findHttpGatewayProviders (cid: CID, routing: Routing, logger: ComponentLogger, allowInsecure: boolean, allowLocal: boolean, options: FindHttpGatewayProvidersOptions = {}): AsyncGenerator<TrustlessGateway> {
+  const accept = httpAddressFilter(allowInsecure, allowLocal)
   for await (const provider of routing.findProviders(cid, options)) {
-    // require http(s) addresses
-    const httpAddresses = filterNonHTTPMultiaddrs(provider.multiaddrs, allowInsecure, allowLocal)
+    const address = provider.multiaddrs.find(accept)
 
-    if (httpAddresses.length === 0) {
+    if (address == null) {
       continue
     }
 
-    // take first address?
-    // /ip4/x.x.x.x/tcp/31337/http
-    // /ip4/x.x.x.x/tcp/31337/https
-    // etc
-    const uri = new URL(multiaddrToUri(httpAddresses[0]))
+    const uri = new URL(multiaddrToUri(address))
 
     yield new TrustlessGateway(uri, provider.fallback, {
       logger,
@@ -108,8 +101,11 @@ export async function limitedResponse (response: Response, byteLimit: number, op
     throw new Error('Response body is not readable')
   }
 
-  const chunkList = new Uint8ArrayList()
-  const fragments: Uint8Array[] = []
+  // A typical block fits in one view or a short array. Only long
+  // streams need a list of completed batches.
+  const chunks: Uint8Array[] = []
+  let completed: Uint8ArrayList | undefined
+  let lastBatchAt = 0
   let received = 0
 
   try {
@@ -123,30 +119,25 @@ export async function limitedResponse (response: Response, byteLimit: number, op
         break
       }
 
-      // Keep ordinary chunks by reference and batch tiny fragments so a
-      // stream of single bytes does not retain one view per byte.
-      if (value instanceof Uint8Array && value.byteLength < 256) {
-        if (value.byteLength > 0) {
-          fragments.push(value)
-        }
-      } else {
-        if (fragments.length > 0) {
-          chunkList.appendAll(fragments)
-          fragments.length = 0
-        }
-        chunkList.append(value)
-      }
-
+      // Preserve validation of non-byte stream values. Check the limit
+      // before flattening any list or copying a batch.
+      const list = value instanceof Uint8Array ? undefined : new Uint8ArrayList(value)
       received += value.byteLength
       if (received > byteLimit) {
-        // No need to consume body here, as we were streaming and hit the limit
         throw new Error(`Response body is greater than the limit (${byteLimit}), received ${received} bytes.`)
       }
+      if (value.byteLength === 0) {
+        continue
+      }
 
-      // Copy only full batches, each smaller than 32 KiB.
-      if (fragments.length === 128) {
-        chunkList.append(uint8ArrayConcat(fragments))
-        fragments.length = 0
+      chunks.push(list?.subarray() ?? value)
+
+      // Count bytes across mixed sizes. Alternating tiny and ordinary
+      // chunks should not keep thousands of backing buffers alive.
+      if (chunks.length === 128) {
+        completed = appendBatch(completed, chunks, received - lastBatchAt)
+        chunks.length = 0
+        lastBatchAt = received
       }
     }
   } finally {
@@ -159,6 +150,20 @@ export async function limitedResponse (response: Response, byteLimit: number, op
       })
   }
 
-  chunkList.appendAll(fragments)
-  return chunkList.subarray()
+  if (completed != null) {
+    completed.appendAll(chunks)
+    return completed.subarray()
+  }
+
+  return chunks.length === 1 ? chunks[0] : uint8ArrayConcat(chunks)
+}
+
+function appendBatch (completed: Uint8ArrayList | undefined, chunks: Uint8Array[], size: number): Uint8ArrayList {
+  const target = completed ?? new Uint8ArrayList()
+  if (size <= 32 * 1024) {
+    target.append(uint8ArrayConcat(chunks))
+  } else {
+    target.appendAll(chunks)
+  }
+  return target
 }

@@ -117,6 +117,49 @@ describe('trustless-gateway-block-broker-utils', () => {
     expect(await limitedResponse(response, expected.length)).to.deep.equal(expected)
   })
 
+  it('limitedResponse preserves interleaved offset views across small and large batch boundaries', async function () {
+    const chunks: Uint8Array[] = []
+    const expected: number[] = []
+    for (let i = 0; i < 257; i++) {
+      const large = i < 128 ? 256 : 512
+      const size = i % 2 === 0 ? 1 : large
+      const view = new Uint8Array(size + 2).fill(255).subarray(1, size + 1)
+      view.fill(i % 251)
+      chunks.push(view)
+      expected.push(...view)
+    }
+    const response = new Response(new ReadableStream({
+      start (controller) {
+        for (const view of chunks) {
+          controller.enqueue(view)
+          controller.enqueue(new Uint8Array(0))
+        }
+        controller.close()
+      }
+    }), { headers: { 'content-length': '1' } })
+
+    expect(await limitedResponse(response, expected.length)).to.deep.equal(Uint8Array.from(expected))
+  })
+
+  it('limitedResponse enforces the actual byte limit at the first full mixed batch', async function () {
+    let index = 0
+    let cancelled = false
+    const response = new Response(new ReadableStream({
+      pull (controller) {
+        controller.enqueue(new Uint8Array(index++ % 2 === 0 ? 1 : 256))
+      },
+      cancel () {
+        cancelled = true
+      }
+    }, { highWaterMark: 0 }))
+
+    await expect(limitedResponse(response, 16447)).to.eventually.be.rejected
+      .with.property('message', 'Response body is greater than the limit (16447), received 16448 bytes.')
+    expect(index).to.equal(128)
+    expect(cancelled).to.equal(true)
+    expect(response.body?.locked).to.equal(false)
+  })
+
   it('limitedResponse counts pending fragments and cancels on overflow without a length header', async function () {
     let cancelled = false
     const response = new Response(new ReadableStream({
